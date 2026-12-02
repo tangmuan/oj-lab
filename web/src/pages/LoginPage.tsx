@@ -157,9 +157,11 @@ export function LoginPage() {
             </button>
           </p>
 
-          <div className="mt-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
-            演示账号：<span className="font-mono text-slate-700 dark:text-slate-300">admin / admin123</span>（管理员）
-          </div>
+          {import.meta.env.DEV && import.meta.env.VITE_SHOW_DEMO_CREDENTIALS === '1' && (
+            <div className="mt-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
+              演示账号：<span className="font-mono text-slate-700 dark:text-slate-300">admin / admin123</span>（管理员）
+            </div>
+          )}
         </div>
       </div>
     </div>

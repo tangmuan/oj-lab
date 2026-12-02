@@ -33,7 +33,7 @@ export function ResultPanel({ status, cases, timeMs = 0, memoryKb = 0, passCount
   const waDiffs = cases.filter((c) => c.status === 'WA' && c.first_diff).slice(0, 3);
 
   return (
-    <div className="card p-4">
+    <div className="card p-4" data-testid="judge-result">
       <div className="flex flex-wrap items-center gap-3">
         <span className={`${BADGE_SIZE} ${meta.className}`}>
           {isRunning && <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-current align-middle" />}

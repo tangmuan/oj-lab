@@ -12,7 +12,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .nvmrc
           cache: npm
           cache-dependency-path: |
             server/package-lock.json
@@ -42,6 +42,21 @@ jobs:
       - name: 前端类型检查
         run: npx tsc --noEmit
         working-directory: web
+
+      - name: 验证前后端生产构建
+        run: npm run build
+
+      - name: 安装浏览器回归环境
+        run: node web/node_modules/playwright-core/cli.js install --with-deps chromium
+
+      - name: 切题异步隔离回归
+        run: npm run test:ui:navigation
+
+      - name: 验证应用部署镜像
+        run: |
+          docker build -t oj-app:test .
+          docker run --rm --entrypoint sh oj-app:test -c 'test "$(id -u)" -ne 0 && test -f dist/db/schema.sql && test -f /app/web/dist/index.html'
+          docker run --rm -e OJ_DEPLOYMENT_MODE=public -e JUDGE_EXECUTOR=docker -e JWT_SECRET=ci-image-validation-secret --entrypoint node oj-app:test -e "require('./dist/db').initDb()"
 
       - name: 后端单元测试
         working-directory: server

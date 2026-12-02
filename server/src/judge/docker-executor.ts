@@ -165,12 +165,16 @@ async function runInContainer(
     // -i 必须显式加：不加时 docker 不会把 CLI 的 stdin 接进容器，
     // 选手程序拿到的永远是 EOF，读入类题目全部会算错
     '-i',
-    '--rm',
+    // 保留退出状态供带外 inspect 读取，finally 中统一删除。
     '--name',
     name,
     '--network',
     'none',
     '--read-only',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
     '--pids-limit',
     '64',
     '--memory',
@@ -193,95 +197,77 @@ async function runInContainer(
     // `g++ -O2 ... -o main main.cpp sh -c ... 20s g++ ...`，g++ 收到多个源文件直接报错
   ];
 
-  const runtimeFile = path.join(dir, '.oj-runtime');
-  const startedFile = path.join(dir, '.oj-started');
-  try {
-    fs.rmSync(runtimeFile, { force: true });
-    fs.rmSync(startedFile, { force: true });
-  } catch {
-    /* the container will report an executor error if the work directory is unavailable */
-  }
-
   const timeout = `${Math.max(1, opts.timeLimitMs) / 1000}s`;
-  const launcher = [
-    'sh',
-    '-c',
-    'limit=$1; shift; : > /box/.oj-started; start=$(date +%s%N); timeout --verbose -k 0.25s "$limit" "$@"; rc=$?; end=$(date +%s%N); printf "%s" "$(( (end-start)/1000000 ))" > /box/.oj-runtime; exit "$rc"',
-    'oj-launcher',
-    timeout,
-    ...argv,
-  ];
+  const launcher = ['timeout', '-k', '0.25s', timeout, ...argv];
 
-  let result: RunResult;
   try {
-    result = await runProcess('docker', [...args, ...launcher], {
-      cwd: dir,
-      timeLimitMs: opts.timeLimitMs + DOCKER_STARTUP_GRACE_MS,
-      memoryLimitMb: memMb,
-      monitorMemory: false,
-      outputLimitBytes: opts.outputLimitBytes,
-      stdin: opts.stdin,
-    });
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    // spawn 阶段就失败：docker 命令不存在（未安装或不在 PATH）
-    throw dockerUnavailable(`未找到 docker 命令（${err instanceof Error ? err.message : String(err)}）`);
-  }
-
-  let programTime = 0;
-  let hasRuntimeMarker = false;
-  let hasStartedMarker = false;
-  try {
-    const raw = fs.readFileSync(runtimeFile, 'utf8');
-    if (/^\d+$/.test(raw)) {
-      programTime = Number(raw);
-      hasRuntimeMarker = true;
+    let result: RunResult;
+    try {
+      result = await runProcess('docker', [...args, ...launcher], {
+        cwd: dir,
+        timeLimitMs: opts.timeLimitMs + DOCKER_STARTUP_GRACE_MS,
+        memoryLimitMb: memMb,
+        monitorMemory: false,
+        outputLimitBytes: opts.outputLimitBytes,
+        stdin: opts.stdin,
+      });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw dockerUnavailable(`未找到 docker 命令（${err instanceof Error ? err.message : String(err)}）`);
     }
-  } catch {
-    // A missing marker means the container did not reach or finish its launcher.
+
+    // 时间、OOM 和退出状态来自 Docker daemon，选手无法通过 /box 文件或 stderr 篡改。
+    const state = await inspectContainer(name);
+    const startedAt = Date.parse(state?.StartedAt ?? '');
+    const finishedAt = Date.parse(state?.FinishedAt ?? '');
+    if (!state || state.Error || !Number.isFinite(startedAt) || startedAt <= 0) {
+      return { ...result, status: 'SE', memoryKb: 0, stderr: state?.Error || result.stderr || 'Docker 容器未能完成启动' };
+    }
+    const timeMs = Math.max(0, (Number.isFinite(finishedAt) && finishedAt > 0 ? finishedAt : Date.now()) - startedAt);
+    let status = result.status;
+    if (status === 'OLE') {
+      // 输出上限由宿主监控；inspect 时容器可能仍在运行。
+    } else if (state.OOMKilled) {
+      status = 'MLE';
+    } else if (status === 'TLE') {
+      // CLI 超时若全部耗在 daemon 启动阶段，应报环境错误而不是选手超时。
+      status = timeMs >= opts.timeLimitMs ? 'TLE' : 'SE';
+    } else if (state.Running) {
+      status = 'SE';
+    } else if (state.ExitCode === 124 || (state.ExitCode === 137 && timeMs >= opts.timeLimitMs)) {
+      status = 'TLE';
+    } else {
+      status = state.ExitCode === 0 ? (timeMs > opts.timeLimitMs ? 'TLE' : 'OK') : 'RE';
+    }
+    return { ...result, status, timeMs, memoryKb: 0, exitCode: state.Running ? result.exitCode : state.ExitCode };
   } finally {
-    try {
-      fs.rmSync(runtimeFile, { force: true });
-    } catch {
-      /* cleanup below still removes the complete work directory */
-    }
-    try {
-      hasStartedMarker = fs.existsSync(startedFile);
-      fs.rmSync(startedFile, { force: true });
-    } catch {
-      /* the complete work directory is removed by the executor */
-    }
-  }
-
-  const timeoutDiagnostic = /timeout: sending signal (?:TERM|KILL) to command/i.test(result.stderr);
-  if (result.exitCode === 124 || timeoutDiagnostic) result = { ...result, status: 'TLE' };
-  else if (result.status === 'RE' && result.exitCode === 137 && hasStartedMarker) result = { ...result, status: 'MLE' };
-  if (!hasStartedMarker && (result.status === 'TLE' || result.status === 'RE')) {
-    // No in-container timing marker means daemon/container startup failed to complete.
-    result = { ...result, status: 'SE', stderr: result.stderr || 'Docker 容器未能完成启动' };
-  } else if (!hasRuntimeMarker && !['OLE', 'MLE', 'SE'].includes(result.status)) {
-    result = { ...result, status: 'SE', stderr: result.stderr || 'Docker 容器未能记录程序运行结果' };
-  } else if (hasRuntimeMarker) {
-    result = { ...result, timeMs: programTime };
-  }
-
-  // 超时/超内存时 runProcess 杀掉的是 docker 客户端，容器本体要显式清理，否则留孤儿容器
-  if (result.status === 'TLE' || result.status === 'MLE' || result.status === 'OLE' || result.status === 'SE') {
+    // 正常、超限、启动失败都清理；先保留状态、inspect，再删除。
     await bestEffortRemoveContainer(name);
   }
+}
 
-  // cgroup OOM 杀进程的退出码是 137；宿主侧采样不到容器内存，MLE 只能靠它判定
-  if (result.status === 'RE' && result.exitCode === 137) {
-    await bestEffortRemoveContainer(name);
-    return { ...result, status: 'MLE' };
-  }
+interface ContainerState {
+  StartedAt: string;
+  FinishedAt: string;
+  Running: boolean;
+  OOMKilled: boolean;
+  ExitCode: number;
+  Error: string;
+}
 
-  if (result.status === 'RE' && !hasRuntimeMarker) {
-    await bestEffortRemoveContainer(name);
-    return { ...result, status: 'SE', memoryKb: 0 };
-  }
-
-  return { ...result, memoryKb: 0 };
+function inspectContainer(name: string): Promise<ContainerState | null> {
+  return new Promise((resolve) => {
+    execFile('docker', ['inspect', '--format', '{{json .State}}', name], {
+      windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024,
+    }, (err, stdout) => {
+      if (err) return resolve(null);
+      try {
+        resolve(JSON.parse(stdout) as ContainerState);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 
 function bestEffortRemoveContainer(name: string): Promise<void> {

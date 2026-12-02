@@ -1,5 +1,5 @@
 # ---------- 阶段 1：构建前端 ----------
-FROM node:20-bookworm-slim AS web-build
+FROM node:22-bookworm-slim AS web-build
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci
@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # ---------- 阶段 2：运行环境（含判题所需编译器） ----------
-FROM node:20-bookworm
+FROM node:22-bookworm
 
 # 判题要真的编译运行用户代码，镜像里必须有工具链
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,6 +27,9 @@ COPY server/ ./server/
 RUN cd server && npm run build
 
 COPY --from=web-build /app/web/dist /app/web/dist
+
+RUN mkdir -p /app/server/data && chown node:node /app/server/data
+USER node
 
 ENV NODE_ENV=production \
     PORT=3001 \

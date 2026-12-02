@@ -19,8 +19,34 @@ import { queueStats } from './judge/queue';
 
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
 
   if (config.trustProxy) app.set('trust proxy', 1);
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    // 开发时 Vite 需要 HMR；生产构建的脚本、字体与 SSE 均由本站提供。
+    if (config.isProd) {
+      res.setHeader('Content-Security-Policy', [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https:",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+      ].join('; '));
+      // 仅对 HTTPS（或可信反代标记的 HTTPS）启用，避免破坏局域网 HTTP 部署。
+      if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    }
+    next();
+  });
 
   app.use(cors({ origin: config.corsOrigin, credentials: true }));
 

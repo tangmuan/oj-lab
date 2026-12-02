@@ -1,6 +1,10 @@
 services:
   api:
     build: .
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the host Docker socket group ID}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     ports:
       - "127.0.0.1:3001:3001"
     volumes:
@@ -32,6 +36,10 @@ services:
 
   judge:
     build: .
+    group_add:
+      - "${DOCKER_GID:?Set DOCKER_GID to the host Docker socket group ID}"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command: ["node", "dist/judge/worker-cli.js"]
     volumes:
       - ${OJ_DATA_DIR:?Set OJ_DATA_DIR to an absolute host path}:${OJ_DATA_DIR:?Set OJ_DATA_DIR to an absolute host path}

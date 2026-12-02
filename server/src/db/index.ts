@@ -10,7 +10,7 @@ export const db = new Database(config.dbPath);
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 // API 与 judge worker 是两个进程并发写同一个库：写锁冲突时排队等 5 秒，
-// 否则默认 0ms 直接抛 SQLITE_BUSY，判题中途报错比排队慢更伤
+// busy_timeout 处理普通锁竞争；tx() 在读取前取得写锁，避免 WAL 快照升级冲突。
 db.pragma('busy_timeout = 5000');
 
 /**
@@ -35,7 +35,7 @@ export function initDb(): void {
   ensureColumn('judge_queue', 'claim_token', 'claim_token TEXT');
 }
 
-/** 事务包装，判题写库时保证原子性 */
+/** 在读取前取得写锁，避免 deferred 事务读后写触发 SQLITE_BUSY_SNAPSHOT。 */
 export function tx<T>(fn: () => T): T {
-  return db.transaction(fn)();
+  return db.transaction(fn).immediate();
 }

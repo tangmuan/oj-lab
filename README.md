@@ -8,7 +8,7 @@
 
 ## 快速开始
 
-需要 Node.js 18+（开发机实测 22），本机已具备 gcc / g++ / javac / python / node。
+需要 Node.js 22（与 `.nvmrc`、CI 和 Docker 镜像一致），本机已具备 gcc / g++ / javac / python / node。
 
 ```bash
 # 1) 后端（端口 3001）
@@ -165,7 +165,7 @@ web/
   scripts/ui-check.mjs 用本机 Edge 跑一遍真实交互并截图
   scripts/ui-dark.mjs  逐页浅色/深色截图并校验深色生效
   tests/              前端格式化与 diff 单测（node:test + tsx）
-.github/workflows/ci.yml  两端类型检查 + 单测
+.github/workflows/ci.yml  两端类型检查 + 生产构建 + 单测 + Docker 镜像构建
 ```
 
 ## 验证方式
@@ -174,6 +174,8 @@ web/
 npm run check                            # 两端 tsc --noEmit（CI 必跑）
 npm run test:unit                        # 单测 + 临时 SQLite 集成回归：五语言、SPJ、队列、权限和封榜
 npm run test:judge                       # 对当前已启动服务运行 API 冒烟脚本
+npm run test:ui                          # 登录→自测→提交的 UI 冒烟（需启动前后端和本机 Edge）
+npm run test:ui:navigation               # 切题时的 SSE/轮询/异步请求隔离回归（先 npm run build）
 cd server && node scripts/contest-freeze.mjs  # 封榜语义回归：三个读接口的打码 / 本人可见 / 管理员全量 / 赛后恢复（需先启动后端）
 cd server && node scripts/contest-visibility.mjs  # 比赛窗口可见性：未开赛隐藏 / 开赛恢复 / 已结束+未开始并存仍可见（需先启动后端）
 cd server && node scripts/spj-stderr.mjs  # SPJ 错因收紧：隐藏点不外泄 checker stderr / 样例正常展示 / SSE 同规则（需先启动后端）
@@ -185,6 +187,8 @@ cd web && node scripts/ui-dark.mjs       # 逐页浅色/深色截图，校验深
 ```
 
 测试使用 `node:test` 与临时数据库/工作目录；需要本地 gcc、g++、Python、Node 和 JDK 来跑真实多语言集成。Docker 可用且 `oj-judge:latest` 镜像存在时会额外跑容器限制回归；CI 会构建该镜像。`ui-*.mjs` 依赖的 `playwright-core` 已锁版本。
+
+`test:judge` 和 `test:ui` 可用 `BASE` 指向已启动的测试服务；UI 截图目录可用 `UI_OUTPUT_DIR` 指定。冒烟会创建题目和提交，请使用测试数据库。登录页默认不展示演示口令，只有显式设置 `VITE_SHOW_DEMO_CREDENTIALS=1` 的 Vite 开发服务才显示；生产构建始终隐藏。
 
 ## API 速览
 
@@ -246,7 +250,7 @@ GET  /api/streams/batch/:id?ticket=                # 批量重判进度 SSE（�
 
 1. `local` 执行器没有文件系统或网络隔离，只适用于可信的本地/内部环境。生产 `public` 模式拒绝非 Docker 执行器。
 2. Docker 容器内通过 cgroup 限制内存，但 Docker 执行器不报告容器峰值内存，因此界面显示 `—`；超限仍按 MLE 判定。宿主 local 模式的 Windows 内存值是采样值。
-3. Docker 执行器依赖 Docker daemon。公网 Compose 将 API 和 worker 分开，但两者都需要 Docker socket（API 自测也会运行容器）；挂载 Docker socket 的服务账号拥有高权限，需限制主机访问并保持系统更新。判题工作目录必须在宿主机与服务容器使用相同绝对路径。
+3. Docker 执行器依赖 Docker daemon。公网 Compose 中 API 和 worker 均以非 root 用户运行，禁用额外 capabilities 和提权；两者目前仍需要 Docker socket（API 自测也会运行容器），访问 socket 仍具有主机级权限，非 root 不能消除这个风险。部署时按 DEPLOY.md 配置数据目录 uid/gid 和 `DOCKER_GID`。请使用专用可信主机；完整移除 API 的 Docker 权限需要把自测也迁入独立队列。判题工作目录必须在宿主机与服务容器使用相同绝对路径。
 4. JWT 仍存于 `localStorage`，XSS 可窃取当前用户 token；SSE 长期 JWT 不放 URL，使用 60 秒一次性 ticket。
 5. SSE ticket 当前存在 API 进程内存；多 API 副本需要共享票据存储或粘性路由。
 6. 热力图按 UTC 日期聚合；北京时间凌晨 0–8 点的提交会计入前一天。

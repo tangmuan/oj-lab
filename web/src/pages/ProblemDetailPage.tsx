@@ -54,6 +54,7 @@ export function ProblemDetailPage() {
   const [mySubs, setMySubs] = useState<SubmissionSummary[]>([]);
   const esRef = useRef<EventSource | null>(null);
   const pollRef = useRef<number | null>(null);
+  const streamEpochRef = useRef(0);
 
   // 自测运行
   const [pane, setPane] = useState<'run' | 'result'>('run');
@@ -72,11 +73,13 @@ export function ProblemDetailPage() {
   /* ---------- 题目信息 ---------- */
   useEffect(() => {
     if (!Number.isInteger(problemId)) return;
+    let active = true;
     setData(null);
     setError('');
     api<ProblemDetail>(`/problems/${problemId}`)
-      .then(setData)
-      .catch((e) => setError(e instanceof ApiError ? e.message : '题目加载失败'));
+      .then((r) => { if (active) setData(r); })
+      .catch((e) => { if (active) setError(e instanceof ApiError ? e.message : '题目加载失败'); });
+    return () => { active = false; };
   }, [problemId]);
 
   useEffect(() => {
@@ -151,6 +154,8 @@ export function ProblemDetailPage() {
 
   /* ---------- 清理流 ---------- */
   const stopStream = useCallback(() => {
+    // 同时失效正在 await 的提交、换票、详情和轮询请求，防止清理后重新创建订阅。
+    streamEpochRef.current += 1;
     esRef.current?.close();
     esRef.current = null;
     if (pollRef.current) {
@@ -159,7 +164,7 @@ export function ProblemDetailPage() {
     }
   }, []);
 
-  useEffect(() => stopStream, [stopStream]);
+  useEffect(() => stopStream, [problemId, stopStream]);
 
   useEffect(() => {
     if (!resizing) return;
@@ -184,6 +189,7 @@ export function ProblemDetailPage() {
   const applyDone = useCallback(
     (detail: SubmissionDetail) => {
       const s = detail.submission;
+      if (s.problem_id !== problemId) return;
       setStatus(s.status);
       setCases(detail.cases as CaseResult[] as LiveCase[]);
       setTimeMs(s.time_ms);
@@ -197,7 +203,7 @@ export function ProblemDetailPage() {
       appliedRef.current.add(s.id);
 
       setData((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.problem.id !== s.problem_id) return prev;
         const submitCount = prev.stats.submitCount + 1;
         const acCount = prev.stats.acCount + (s.status === 'AC' ? 1 : 0);
         return {
@@ -217,15 +223,18 @@ export function ProblemDetailPage() {
       });
       loadMySubs();
     },
-    [loadMySubs]
+    [loadMySubs, problemId]
   );
 
   /* ---------- 兜底轮询（SSE 断线时用） ---------- */
   const startPolling = useCallback(
-    (submissionId: number) => {
+    (submissionId: number, epoch: number) => {
+      const isCurrent = () => streamEpochRef.current === epoch;
       const tick = async () => {
+        if (!isCurrent()) return;
         try {
           const detail = await api<SubmissionDetail>(`/submissions/${submissionId}`);
+          if (!isCurrent() || detail.submission.problem_id !== problemId) return;
           if (!['PENDING', 'JUDGING'].includes(detail.submission.status)) {
             applyDone(detail);
             return;
@@ -234,12 +243,12 @@ export function ProblemDetailPage() {
           setCases(detail.cases as CaseResult[] as LiveCase[]);
           pollRef.current = window.setTimeout(tick, 800);
         } catch {
-          pollRef.current = window.setTimeout(tick, 1500);
+          if (isCurrent()) pollRef.current = window.setTimeout(tick, 1500);
         }
       };
       pollRef.current = window.setTimeout(tick, 600);
     },
-    [applyDone]
+    [applyDone, problemId]
   );
 
   /* ---------- 提交 ---------- */
@@ -263,6 +272,8 @@ export function ProblemDetailPage() {
     setTotalCount(0);
     setStatus('PENDING');
     stopStream();
+    const epoch = streamEpochRef.current;
+    const isCurrent = () => streamEpochRef.current === epoch;
     setPane('result');
 
     try {
@@ -270,6 +281,7 @@ export function ProblemDetailPage() {
         method: 'POST',
         body: { problemId, language, code },
       });
+      if (!isCurrent()) return;
 
       // 换票失败不能把已经成功的提交报成「提交失败」，退回轮询兜底
       let ticket: string | null = null;
@@ -278,8 +290,9 @@ export function ProblemDetailPage() {
       } catch {
         ticket = null;
       }
+      if (!isCurrent()) return;
       if (!ticket) {
-        startPolling(created.id);
+        startPolling(created.id, epoch);
         return;
       }
 
@@ -287,6 +300,7 @@ export function ProblemDetailPage() {
       esRef.current = es;
 
       es.onmessage = (ev) => {
+        if (!isCurrent()) return;
         const msg = JSON.parse(ev.data) as
           | { type: 'snapshot'; status: JudgeStatus; cases: LiveCase[] }
           | { type: 'status'; status: JudgeStatus }
@@ -319,21 +333,23 @@ export function ProblemDetailPage() {
           esRef.current = null;
           // 拉一次完整详情，保证样例/用例数据与数据库一致
           api<SubmissionDetail>(`/submissions/${created.id}`)
-            .then(applyDone)
+            .then((detail) => { if (isCurrent()) applyDone(detail); })
             .catch(() => undefined);
         }
       };
 
       es.onerror = () => {
+        if (!isCurrent()) return;
         es.close();
         esRef.current = null;
-        startPolling(created.id);
+        startPolling(created.id, epoch);
       };
     } catch (e) {
+      if (!isCurrent()) return;
       setStatus(null);
       setSubmitError(e instanceof ApiError ? e.message : '提交失败，请重试');
     } finally {
-      setSubmitting(false);
+      if (isCurrent()) setSubmitting(false);
     }
   }
 

@@ -29,8 +29,10 @@ export function acquireExecutionLease(userId: number, maximum: number, leaseMs =
   const id = randomUUID();
   return tx(() => {
     db.prepare('DELETE FROM execution_leases WHERE expires_at_ms <= ?').run(now);
-    const active = (db.prepare('SELECT COUNT(*) AS c FROM execution_leases').get() as { c: number }).c;
-    if (active >= maximum) return null;
+    // 保留全局资源上限，同时每个账号只允许一个在途自测，避免单人占满所有槽位。
+    const active = db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(user_id = ?), 0) AS own FROM execution_leases')
+      .get(userId) as { total: number; own: number };
+    if (active.total >= maximum || active.own > 0) return null;
     db.prepare('INSERT INTO execution_leases (id, user_id, expires_at_ms) VALUES (?, ?, ?)').run(id, userId, now + leaseMs);
     return id;
   });

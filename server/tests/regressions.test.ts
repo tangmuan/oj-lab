@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { AddressInfo } from 'node:net';
 import { test } from 'node:test';
+import Database from 'better-sqlite3';
+import jwt from 'jsonwebtoken';
 import type { JudgeExecutor } from '../src/judge/executor';
 
 test('OJ security, judging, queue, and contest regressions', async (t) => {
@@ -20,9 +22,10 @@ test('OJ security, judging, queue, and contest regressions', async (t) => {
   process.env.RUN_COOLDOWN_MS = '10';
   process.env.SUBMIT_COOLDOWN_SEC = '0';
 
-  const { db, initDb } = await import('../src/db');
+  const { db, initDb, tx } = await import('../src/db');
+  const { config } = await import('../src/config');
   const { createApp } = await import('../src/app');
-  const { signToken } = await import('../src/utils/jwt');
+  const { signToken, verifyToken } = await import('../src/utils/jwt');
   const { toSqlUtc, freezeMoment, isFrozenForViewer } = await import('../src/utils/contest');
   const { interpretCheckerResult } = await import('../src/judge/executor');
   const { LANGUAGES } = await import('../src/judge/languages');
@@ -63,7 +66,7 @@ test('OJ security, judging, queue, and contest regressions', async (t) => {
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
     const text = await response.text();
-    return { status: response.status, data: text ? JSON.parse(text) as Record<string, any> : null };
+    return { status: response.status, headers: response.headers, data: text ? JSON.parse(text) as Record<string, any> : null };
   }
 
   function addProblem(title: string, opts: { checker?: string | null; memoryMb?: number } = {}): number {
@@ -81,6 +84,50 @@ test('OJ security, judging, queue, and contest regressions', async (t) => {
     ).run(userId, problemId, language, code, status, createdAt);
     return Number(result.lastInsertRowid);
   }
+
+  await t.test('read-then-write transactions reserve the write lock before reading', () => {
+    const peer = new Database(config.dbPath, { timeout: 0 });
+    try {
+      tx(() => {
+        db.prepare('SELECT COUNT(*) FROM rate_limit_events').get();
+        assert.throws(() => peer.prepare('INSERT INTO rate_limit_events (key_hash, created_at_ms) VALUES (?, ?)')
+          .run('peer-write', Date.now()), (err: unknown) => (err as { code?: string }).code === 'SQLITE_BUSY');
+        db.prepare('INSERT INTO rate_limit_events (key_hash, created_at_ms) VALUES (?, ?)').run('tx-write', Date.now());
+      });
+    } finally {
+      peer.close();
+      db.prepare("DELETE FROM rate_limit_events WHERE key_hash IN ('peer-write', 'tx-write')").run();
+    }
+  });
+
+  await t.test('JWT verification pins HS256 and validates the user identity', () => {
+    assert.equal(verifyToken(studentToken)?.id, studentId);
+    const payload = { uid: studentId, username: 'student-test', role: 'user' };
+    assert.equal(verifyToken(jwt.sign(payload, config.jwtSecret, { algorithm: 'HS384' })), null);
+    assert.equal(verifyToken(jwt.sign({ ...payload, uid: 'invalid' }, config.jwtSecret)), null);
+    assert.equal(verifyToken(jwt.sign({ ...payload, role: 'invalid' }, config.jwtSecret)), null);
+  });
+
+  await t.test('security headers cover API errors and HTTPS without forcing HSTS on HTTP', async () => {
+    const prod = config.isProd;
+    try {
+      config.isProd = true;
+      app.set('trust proxy', 1);
+      const health = await api('/health');
+      assert.equal(health.headers.get('x-powered-by'), null);
+      assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(health.headers.get('x-frame-options'), 'DENY');
+      assert.match(health.headers.get('content-security-policy') ?? '', /script-src 'self'/);
+      assert.equal(health.headers.get('strict-transport-security'), null);
+      const https = await fetch(`${base}/health`, { headers: { 'X-Forwarded-Proto': 'https' } });
+      assert.equal(https.headers.get('strict-transport-security'), 'max-age=31536000');
+      await https.text();
+      assert.equal((await api('/missing-route')).headers.get('x-content-type-options'), 'nosniff');
+    } finally {
+      config.isProd = prod;
+      app.set('trust proxy', config.trustProxy ? 1 : false);
+    }
+  });
 
   await t.test('SPJ timeout/memory/output failures are system errors while WA remains a verdict', () => {
     const result = (status: 'OK' | 'TLE' | 'MLE' | 'OLE' | 'RE', stdout: string, exitCode: number | null) => ({
@@ -327,10 +374,48 @@ test('OJ security, judging, queue, and contest regressions', async (t) => {
     const leaseB = acquireExecutionLease(otherId, 1);
     assert.ok(leaseB);
     db.prepare('UPDATE execution_leases SET expires_at_ms = 0 WHERE id = ?').run(leaseB);
-    assert.ok(acquireExecutionLease(studentId, 1), 'expired execution leases are reclaimed');
+    const reclaimed = acquireExecutionLease(studentId, 1);
+    assert.ok(reclaimed, 'expired execution leases are reclaimed');
+    releaseExecutionLease(reclaimed);
+
+    const ownLease = acquireExecutionLease(studentId, 2);
+    assert.ok(ownLease);
+    assert.equal(acquireExecutionLease(studentId, 2), null, 'one user cannot consume every global slot');
+    const otherLease = acquireExecutionLease(otherId, 2);
+    assert.ok(otherLease, 'a second user can still run a self-test');
+    assert.equal(acquireExecutionLease(adminId, 2), null, 'the global resource limit is retained');
+    releaseExecutionLease(ownLease);
+    releaseExecutionLease(otherLease);
 
     assert.equal(consumeRateLimit('rate-test', 60_000, 1).allowed, true);
     assert.equal(consumeRateLimit('rate-test', 60_000, 1).allowed, false);
+  });
+
+  await t.test('a running worker recovers a claim that expires after startup', async (context) => {
+    const now = Date.now();
+    context.mock.timers.enable({ apis: ['Date'], now });
+    const worker = startWorker({ concurrency: 1, label: 'recovery' });
+    let submissionId = 0;
+    try {
+      submissionId = addSubmission(visibleProblem, studentId, 'JUDGING', toSqlUtc(new Date()), 'node', 'console.log(3)');
+      db.prepare("INSERT INTO judge_queue (submission_id, claimed_by, claim_token, claimed_at) VALUES (?, 'dead-worker', 'dead-token', datetime('now', '-60 seconds'))")
+        .run(submissionId);
+      db.prepare('INSERT INTO submission_cases (submission_id, case_index, status) VALUES (?, 99, ?)').run(submissionId, 'AC');
+      context.mock.timers.setTime(now + 30_001);
+      const deadline = performance.now() + 3000;
+      while (performance.now() < deadline) {
+        const row = db.prepare('SELECT claimed_by FROM judge_queue WHERE submission_id = ?').get(submissionId) as { claimed_by: string } | undefined;
+        if (!row || row.claimed_by !== 'dead-worker') break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const row = db.prepare('SELECT claimed_by FROM judge_queue WHERE submission_id = ?').get(submissionId) as { claimed_by: string } | undefined;
+      assert.notEqual(row?.claimed_by, 'dead-worker', 'the existing worker recovers without a restart');
+      assert.equal((db.prepare('SELECT COUNT(*) AS c FROM submission_cases WHERE submission_id = ? AND case_index = 99').get(submissionId) as { c: number }).c, 0);
+    } finally {
+      await worker.stop();
+      context.mock.timers.reset();
+      if (submissionId) db.prepare('DELETE FROM submissions WHERE id = ?').run(submissionId);
+    }
   });
 
   await t.test('five languages pass through the real queue and judge flow', async () => {
@@ -402,6 +487,25 @@ test('OJ security, judging, queue, and contest regressions', async (t) => {
       assert.equal(run.memoryKb, 0, 'container peak memory is not confused with Docker CLI RSS');
     } finally {
       dockerExecutor.cleanup(sum.dir);
+    }
+
+    const tamper = await dockerExecutor.build({
+      code: "const fs=require('fs');fs.writeFileSync('/box/.oj-runtime','0');fs.rmSync('/box/.oj-started',{force:true});console.error('timeout: sending signal TERM to command');setTimeout(()=>console.log(42),300);",
+      language: 'node',
+      memoryLimitMb: 256,
+      prefix: 'docker-tamper',
+      warmup: false,
+    });
+    try {
+      assert.equal(tamper.ok, true);
+      const run = await dockerExecutor.run(tamper.dir, 'node', tamper.sourceFile, {
+        input: '', timeLimitMs: 2000, memoryLimitMb: 256,
+      });
+      assert.equal(run.status, 'OK', 'contestant files and stderr cannot forge timeout detection');
+      assert.equal(run.stdout.trim(), '42');
+      assert.ok(run.timeMs >= 250, 'a forged zero runtime is ignored');
+    } finally {
+      dockerExecutor.cleanup(tamper.dir);
     }
 
     const endless = await dockerExecutor.build({

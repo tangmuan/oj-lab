@@ -4,4 +4,7 @@ server/data
 web/screenshots
 .git
 .workbuddy
+tmp
+verify_tmp
+server/.env
 *.log

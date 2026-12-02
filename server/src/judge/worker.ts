@@ -25,36 +25,53 @@ export function startWorker(opts: { concurrency: number; label: string }): Worke
 
   let stopped = false;
   let running = 0;
+  let nextRecoveryAt = Date.now() + 30_000;
   const inflight = new Set<Promise<void>>();
 
   // 120ms 轮询一次：单次是带索引的本地查询，成本可忽略；判题本身是秒级操作，实时性足够
   const poll = (): void => {
     if (stopped) return;
-    while (running < opts.concurrency) {
-      const claim = claimNext(workerId);
-      if (!claim) break;
-      running += 1;
-      // judgeOne 开头（第一个 await 之前）同步把状态置为 JUDGING，
-      // 因此 claim 与置位之间不存在被 API 再次入队的窗口
-      const p = judgeOne(claim.submissionId, workerId, claim.token)
-        .catch((err) => {
-          console.error(`[judge:${workerId}] submission ${claim.submissionId} crashed`, err);
-          try {
-            retryClaim(claim.submissionId, workerId, claim.token);
-          } catch (retryErr) {
-            console.error(`[judge:${workerId}] could not release submission ${claim.submissionId}`, retryErr);
-          }
-        })
-        .finally(() => {
-          running -= 1;
-          inflight.delete(p);
-        });
-      inflight.add(p);
+    try {
+      if (Date.now() >= nextRecoveryAt) {
+        nextRecoveryAt = Date.now() + 30_000;
+        const recovered = recoverExpiredQueue();
+        if (recovered > 0) console.log(`[judge:${workerId}] 恢复了 ${recovered} 条过期待判任务`);
+      }
+      while (running < opts.concurrency) {
+        const claim = claimNext(workerId);
+        if (!claim) break;
+        running += 1;
+        // judgeOne 开头（第一个 await 之前）同步把状态置为 JUDGING，
+        // 因此 claim 与置位之间不存在被 API 再次入队的窗口
+        const p = judgeOne(claim.submissionId, workerId, claim.token)
+          .catch((err) => {
+            console.error(`[judge:${workerId}] submission ${claim.submissionId} crashed`, err);
+            try {
+              retryClaim(claim.submissionId, workerId, claim.token);
+            } catch (retryErr) {
+              console.error(`[judge:${workerId}] could not release submission ${claim.submissionId}`, retryErr);
+            }
+          })
+          .finally(() => {
+            running -= 1;
+            inflight.delete(p);
+          });
+        inflight.add(p);
+      }
+    } catch (err) {
+      // 一次锁竞争或数据库暂时不可用不应使整个 worker 退出。
+      console.error(`[judge:${workerId}] queue polling failed`, err);
     }
   };
 
   const timer = setInterval(poll, 120);
-  const heartbeat = setInterval(() => heartbeatClaims(workerId), claimHeartbeatIntervalMs);
+  const heartbeat = setInterval(() => {
+    try {
+      heartbeatClaims(workerId);
+    } catch (err) {
+      console.error(`[judge:${workerId}] claim heartbeat failed`, err);
+    }
+  }, claimHeartbeatIntervalMs);
   // 先立刻跑一轮，别让第一条提交白等 120ms
   poll();
 
@@ -77,8 +94,8 @@ export function installWorkerSignals(handle: WorkerHandle): void {
   let stopping = false;
   const shutdown = (): void => {
     if (stopping) {
-      // 二次 Ctrl+C：不等判题了，直接走人（JUDGING 会被下次启动的 worker 恢复）
-      console.log('[judge] 强制退出，未完成提交将在下次启动时恢复');
+      // 二次 Ctrl+C：不等判题了，由其他 worker 的定期扫描或下次启动恢复。
+      console.log('[judge] 强制退出，未完成提交将在租约过期后由 worker 恢复');
       process.exit(0);
     }
     stopping = true;

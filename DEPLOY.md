@@ -30,7 +30,7 @@
    | C | `gcc`（-std=c17，链接 `-lm`） |
    | C++ | `g++`（-std=c++17） |
    | Python | `python`（3.11+，支持 `-X utf8` 与 `-m py_compile`） |
-   | Node.js | `node`（20+） |
+   | Node.js | `node`（22） |
    | Java | `javac` / `java`（17+） |
 
    仓库已提供镜像定义，使用 `docker build -t oj-judge:latest -f server/docker/judge.Dockerfile server/docker` 构建。
@@ -52,7 +52,7 @@ npm run judge
 **行为说明**
 
 - 编译、运行、checker **全部在容器里完成**（包括 gcc/g++/javac 本身），宿主机不需要装任何工具链；
-- 每条命令一个一次性容器：`docker run --rm --network none --read-only --pids-limit 64 --memory {limit}m --memory-swap {limit}m --cpus 1 --user 65534 --tmpfs /tmp:rw,size=64m -v {工作目录}:/box -w /box`；容器对宿主的可见面只有挂载的一次性工作目录（判完即删），读不到数据库、源码仓库等任何数据目录；
+- 每条命令一个一次性容器：`docker run --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory {limit}m --memory-swap {limit}m --cpus 1 --user 65534 --tmpfs /tmp:rw,size=64m -v {工作目录}:/box -w /box`；容器退出后由宿主通过 `docker inspect` 读取起止时间、OOM 和退出状态，再统一删除。计时不再信任选手可写的 `/box` 文件或 stderr。容器对宿主的可见面只有挂载的一次性工作目录（判完即删），读不到数据库、源码仓库等任何数据目录；
 - 选手程序时限在容器内开始计时，不计 Docker daemon/容器启动；外层另留启动宽限并在异常退出时删除容器。超时、输出上限和 cgroup OOM 分别映射 TLE、OLE、MLE。Docker 执行器暂不报告容器峰值内存，界面显示 `—`；
 - docker 不存在、daemon 没起、镜像缺失时，提交判为 SE、自测运行返回 503，错误信息直接说明原因，不会冒充成编译错误；
 - 每条命令使用一次性容器，编译型程序每个测试点都会启动容器，因此总提交响应时间会包含多次容器启动；单个测试点的程序时限不包含该启动时间。
@@ -61,7 +61,7 @@ npm run judge
 
 ## A. 局域网部署（最快，Windows 本机）
 
-前提：这台机器装了 Node.js 20+、gcc/g++、JDK、Python（本项目开发机已具备）。
+前提：这台机器装了 Node.js 22、gcc/g++、JDK、Python（本项目开发机已具备）。
 
 ```bash
 # 1) 装依赖（首次）
@@ -116,8 +116,8 @@ pm2 save
 ```bash
 sudo apt update
 sudo apt install -y curl build-essential python3 openjdk-17-jdk-headless nginx
-# Node 20 LTS
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Node 22
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 ```
 
@@ -211,7 +211,11 @@ sudo certbot --nginx -d oj.example.com   # 自动配 HTTPS 并续期
 # Linux 宿主机上的绝对路径；该路径会以相同绝对路径挂入 API、worker 和判题容器
 export OJ_DATA_DIR=/srv/oj-data
 sudo mkdir -p "$OJ_DATA_DIR"
-sudo chown "$USER" "$OJ_DATA_DIR"
+# 官方 Node 镜像中 node 用户的 uid/gid 均为 1000。
+sudo chown 1000:1000 "$OJ_DATA_DIR"
+# 旧数据目录升级时，先停服务并备份，再修正目录和数据库文件的属主。
+# sudo chown -R 1000:1000 "$OJ_DATA_DIR"
+export DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
 
 # 生产密钥与数据路径只通过环境传入，不写入仓库
 export JWT_SECRET="$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")"
@@ -223,7 +227,7 @@ docker compose up -d
 docker compose logs -f api judge
 ```
 
-反向代理只转发到本机 `127.0.0.1:3001`，关闭 SSE buffering，并只对外开放 80/443。Compose 运行 API 与独立 worker 两个服务，使用同一 SQLite 文件；判题工作目录按宿主绝对路径 bind mount，容器与 Docker daemon 看到的源路径保持一致。API 和 worker 都挂载 Docker socket，因为自测和正式提交都必须走隔离执行器。
+反向代理只转发到本机 `127.0.0.1:3001`，关闭 SSE buffering，并只对外开放 80/443。Compose 的 API 与独立 worker 均以 `node`（uid 1000）运行，丢弃 capabilities、禁止提权，通过 `DOCKER_GID` 取得 socket 的组权限。两者使用同一 SQLite 文件；判题工作目录按宿主绝对路径 bind mount，容器与 Docker daemon 看到的源路径保持一致。API 和 worker 目前都挂载 Docker socket，因为自测和正式提交都必须走隔离执行器。
 
 生产没有公开默认管理员或默认密码。首次初始化时交互式读取账号和密码，然后在 API 镜像中运行一次性命令：
 
@@ -236,7 +240,7 @@ docker compose run --rm -e OJ_ADMIN_USERNAME -e OJ_ADMIN_PASSWORD api node dist/
 unset OJ_ADMIN_USERNAME OJ_ADMIN_PASSWORD
 ```
 
-`OJ_DATA_DIR` 必须是 Linux Docker daemon 可访问的绝对路径。挂载 `/var/run/docker.sock` 会给应用进程 Docker 主机级权限；请专用部署主机，限制 shell/SSH 访问并及时更新主机和镜像。
+`OJ_DATA_DIR` 必须是 Linux Docker daemon 可访问且 uid 1000 可写的绝对路径。非 root 和 capabilities 限制并不能消除 Docker socket 带来的主机级权限；请使用专用部署主机，限制 shell/SSH 访问并及时更新主机和镜像。不能直接移除 API 的 socket，否则自测失效。进一步隔离需要将自测迁入 worker 队列，或使用按镜像、挂载路径和容器配置校验的专用代理；仅按 Docker API 路径放行通用 socket-proxy 仍会允许创建高权限容器。
 
 ---
 

@@ -39,7 +39,7 @@ authRouter.post(
     // 首个注册用户自动成为管理员，方便本地开箱使用
     const count = (db.prepare('SELECT COUNT(*) AS c FROM users').get() as { c: number }).c;
     const role = count === 0 && config.deploymentMode === 'development' ? 'admin' : 'user';
-    const hash = await bcrypt.hash(password, 10);
+    const hash = await bcrypt.hash(password, 12);
 
     const info = db
       .prepare('INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)')
